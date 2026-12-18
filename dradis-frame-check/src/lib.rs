@@ -5,30 +5,26 @@
 
 extern crate alloc;
 
+mod checksum;
 mod view;
 
-use alloc::{rc::Rc, sync::Arc};
-use core::{cell::RefCell, fmt, hash::Hasher as _, ops::Deref};
-use std::{
-    fs::{self, File},
-    io::{self, BufWriter},
-    path::Path,
-};
+pub use view::{ClearedFrameView, FrameView, QRCodeFrameView};
+
+use alloc::rc::Rc;
+use core::{cell::RefCell, fmt, ops::Deref};
+use std::{io, path::Path};
 
 use pix::{
     Raster, Region,
     bgr::{Bgr8, Bgra8},
     chan::Ch8,
     el::Pixel,
-    gray::Gray8,
     rgb::Rgb8,
 };
-use png::{BitDepth, ColorType, Encoder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use threads_pool::ThreadPool;
-use tracing::{debug, error, trace_span, warn};
-use twox_hash::XxHash64;
+use tracing::{debug, trace_span, warn};
 
 const HEADER_VERSION_MAJOR: u8 = 2;
 
@@ -119,10 +115,16 @@ where
         Self(Raster::<P>::with_u8_buffer(width, height, bytes.to_vec()))
     }
 
+    /// Borrow this raster for read-only frame operations.
+    #[must_use]
+    pub fn as_view(&self) -> FrameView<'_, P> {
+        FrameView::from_frame(self)
+    }
+
     /// Returns the raw framebuffer content, as bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        self.0.as_u8_slice()
+        self.as_view().as_bytes()
     }
 
     fn clear(&self, width: u32, height: u32) -> Self {
@@ -139,42 +141,26 @@ where
         FrameInner(cleared)
     }
 
-    fn crop(&self, width: u32, height: u32) -> Self {
-        let region = Region::new(0, 0, QRCODE_WIDTH, QRCODE_HEIGHT);
-
-        let mut smaller = Raster::with_clear(width, height);
-        smaller.copy_raster((), &self.0, region);
-
-        Self(smaller)
-    }
-
     /// Returns the pixel value located at the given coordinates
     ///
     /// # Panics
     ///
-    /// If the pixel coordinates can't be converted to the underlying representation.
+    /// If either coordinate lies outside the frame.
     #[must_use]
     pub fn pixel(&self, x: u32, y: u32) -> P {
-        self.0.pixel(
-            i32::try_from(x).expect("Can't convert i32 to u32"),
-            i32::try_from(y).expect("Can't convert i32 to u32"),
-        )
-    }
-
-    fn to_luma(&self) -> Raster<Gray8> {
-        Raster::with_raster(&self.0)
+        self.as_view().pixel(x, y)
     }
 
     /// Returns the height of the frame, in pixels
     #[must_use]
     pub fn height(&self) -> usize {
-        self.0.height() as usize
+        self.as_view().height()
     }
 
     /// Returns the width of the frame, in pixels
     #[must_use]
     pub fn width(&self) -> usize {
-        self.0.width() as usize
+        self.as_view().width()
     }
 
     /// Writes our frame buffer as is, to a file identified by the given path.
@@ -186,7 +172,7 @@ where
     where
         PA: AsRef<Path>,
     {
-        fs::write(path, self.0.as_u8_slice())
+        self.as_view().write_to_raw(path)
     }
 }
 
@@ -200,17 +186,7 @@ impl FrameInner<Rgb8> {
     where
         P: AsRef<Path>,
     {
-        let file = File::create(path)?;
-        let writer = BufWriter::new(file);
-
-        let mut encoder = Encoder::new(writer, self.0.width(), self.0.height());
-        encoder.set_color(ColorType::Rgb);
-        encoder.set_depth(BitDepth::Eight);
-
-        let mut writer = encoder.write_header()?;
-        writer.write_image_data(self.0.as_u8_slice())?;
-
-        Ok(())
+        self.as_view().write_to_png(path)
     }
 }
 
@@ -245,29 +221,21 @@ where
         Self(FrameInner::from_raw_bytes(width, height, bytes))
     }
 
-    /// Decodes the QR Code content found in a [`QRCodeFrame`]
+    /// Borrow this frame with the same QR state and pixel type.
+    #[must_use]
+    pub fn as_view(&self) -> QRCodeFrameView<'_, P> {
+        QRCodeFrameView::from_frame(&self.0)
+    }
+
+    /// Decodes the QR Code content found in a [`QRCodeFrame`].
+    ///
+    /// Decode through the frame's typed borrowed view.
     ///
     /// # Errors
     ///
     /// IF the QR Code can't be decoded
     pub fn qrcode_content(&self) -> Result<String, FrameError> {
-        trace_span!("QR Code Detection").in_scope(|| {
-            let cropped = self.0.crop(QRCODE_WIDTH, QRCODE_HEIGHT);
-            let luma = cropped.to_luma();
-
-            let result = rxing::helpers::detect_in_luma(
-                luma.as_u8_slice().to_vec(),
-                QRCODE_WIDTH,
-                QRCODE_HEIGHT,
-                Some(rxing::BarcodeFormat::QR_CODE),
-            )
-            .map_err(|_e| {
-                warn!("Couldn't detect a QR Code.");
-                FrameError::InvalidFrame
-            })?;
-
-            Ok(result.getText().to_owned())
-        })
+        self.as_view().qrcode_content()
     }
 
     /// Decodes and parses the [`Metadata`] found in a [`QRCodeFrame`]
@@ -276,16 +244,7 @@ where
     ///
     /// If the QR Code can't be decoded, or if the [`Metadata`] can't be parsed.
     pub fn metadata(&self) -> Result<Metadata, FrameError> {
-        let content = self.qrcode_content()?;
-
-        debug!("JSON Payload: {content}");
-
-        trace_span!("JSON Payload Parsing").in_scope(|| {
-            serde_json::from_str(&content).map_err(|_e| {
-                warn!("Couldn't parse JSON content.");
-                FrameError::IntegrityFailure
-            })
-        })
+        self.as_view().metadata()
     }
 
     /// Creates a [`ClearedFrame`] out of a [`QRCodeFrame`]
@@ -304,11 +263,31 @@ where
 impl QRCodeFrame<Rgb8> {
     /// Creates a [`QRCodeFrame`] from a raw frame buffer, with inverted Red and Blue Color
     /// Channels
+    ///
+    /// # Panics
+    ///
+    /// Panic if the dimensions or buffer length are invalid.
     #[must_use]
     pub fn from_raw_bytes_with_swapped_channels(width: u32, height: u32, bytes: &[u8]) -> Self {
-        let bgr = Raster::<Bgr8>::with_u8_buffer(width, height, bytes.to_vec());
+        Self::try_from_raw_bytes_with_swapped_channels(width, height, bytes)
+            .expect("Invalid BGR frame dimensions or buffer length")
+    }
 
-        Self(FrameInner(Raster::with_raster(&bgr)))
+    /// Validate BGR24 input and copy it into an owned RGB QR frame.
+    ///
+    /// Normalize channel order before QR extraction, so both QR decoding
+    /// and cleared-frame hashing operate on RGB-typed frames.
+    ///
+    /// # Errors
+    ///
+    /// Return [`FrameError::InvalidFrame`] if the dimensions or buffer
+    /// length are invalid.
+    pub fn try_from_raw_bytes_with_swapped_channels(
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+    ) -> Result<Self, FrameError> {
+        FrameView::<Bgr8>::from_raw_bytes(width, height, bytes).map(FrameView::to_rgb)
     }
 }
 
@@ -333,6 +312,12 @@ impl<P> ClearedFrame<P>
 where
     P: FramePixel,
 {
+    /// Borrow this frame in its cleared state without copying its pixels.
+    #[must_use]
+    pub fn as_view(&self) -> ClearedFrameView<'_, P> {
+        ClearedFrameView::from_frame(&self.0)
+    }
+
     /// Converts a [`ClearedFrame`] pixel type to another
     #[must_use]
     pub fn convert<D>(self) -> ClearedFrame<D>
@@ -356,9 +341,7 @@ impl ClearedFrame<Rgb8> {
     /// Computes the checksum of [`QRCodeFrame`], without the QR Code area. Only relevant for RGB24.
     #[must_use]
     pub fn compute_checksum(&self) -> u64 {
-        let mut hasher = XxHash64::with_seed(0);
-        hasher.write(self.0.0.as_u8_slice());
-        hasher.finish()
+        self.as_view().compute_checksum()
     }
 }
 
@@ -437,6 +420,11 @@ pub struct DecodeCheckArgs {
 
 /// Decodes a raw frame buffer and checks whether the frame is valid or not.
 ///
+/// The buffer contains tightly packed RGB24 or BGR24 pixels. Validation
+/// borrows RGB input; BGR input becomes an owned RGB frame before
+/// QR extraction. A cleared RGB view provides checksum calculation.
+/// A frame dump takes an owned copy for its background worker.
+///
 /// To consider a frame valid, the frame needs to:
 /// - Have a QR Code that can be decoded and parsed into [`Metadata`]
 /// - Its version must match our current version expectations
@@ -445,42 +433,28 @@ pub struct DecodeCheckArgs {
 ///
 /// # Errors
 ///
-/// If the frame metadata can't be decoded, or if the frame is invalid.
+/// If the buffer length does not match its dimensions, the frame metadata
+/// cannot be decoded, or the frame is invalid.
 #[expect(
     clippy::needless_pass_by_value,
     reason = "Yes, clippy, that's really what we want."
 )]
 pub fn decode_and_check_frame(data: &[u8], args: DecodeCheckArgs) -> Result<Metadata, FrameError> {
     let last_frame_index = args.previous_frame_idx;
-
-    let image = trace_span!("Framebuffer Importation").in_scope(|| {
-        if args.swap_channels {
-            Arc::new(QRCodeFrame::from_raw_bytes_with_swapped_channels(
-                args.width,
-                args.height,
-                data,
-            ))
-        } else {
-            Arc::new(QRCodeFrame::from_raw_bytes(args.width, args.height, data))
-        }
-    });
+    if args.width < QRCODE_WIDTH || args.height < QRCODE_HEIGHT {
+        return Err(FrameError::InvalidFrame);
+    }
+    let normalized;
+    let image = if args.swap_channels {
+        normalized =
+            QRCodeFrame::try_from_raw_bytes_with_swapped_channels(args.width, args.height, data)?;
+        normalized.as_view()
+    } else {
+        QRCodeFrameView::<Rgb8>::from_raw_bytes(args.width, args.height, data)?
+    };
 
     if let DecodeCheckArgsDump::Always(pool) = &args.dump {
-        let thread_image = image.clone();
-
-        pool.borrow_mut().spawn_and_queue(move || {
-            if let Err(e) =
-                thread_image.write_to_png(format!("dumped-buffer-{}.png", args.sequence))
-            {
-                error!("Error writing file: {e}");
-            }
-
-            if let Err(e) =
-                thread_image.write_to_raw(format!("dumped-buffer-{}.rgb888.raw", args.sequence))
-            {
-                error!("Error writing file: {e}");
-            }
-        });
+        image.queue_dump(pool, format!("dumped-buffer-{}", args.sequence));
     }
 
     let metadata = image.metadata()?;
@@ -514,22 +488,7 @@ pub fn decode_and_check_frame(data: &[u8], args: DecodeCheckArgs) -> Result<Meta
         );
 
         if let DecodeCheckArgsDump::Corrupted(pool) = &args.dump {
-            let thread_image = image.clone();
-
-            pool.borrow_mut().spawn_and_queue(move || {
-                if let Err(e) = thread_image
-                    .write_to_png(format!("dumped-buffer-broken-{}.png", metadata.index))
-                {
-                    error!("Error writing file: {e}");
-                }
-
-                if let Err(e) = thread_image.write_to_raw(format!(
-                    "dumped-buffer-broken-{}.rgb888.raw",
-                    metadata.index
-                )) {
-                    error!("Error writing file: {e}");
-                }
-            });
+            image.queue_dump(pool, format!("dumped-buffer-broken-{}", metadata.index));
         }
 
         return Err(FrameError::IntegrityFailure);
