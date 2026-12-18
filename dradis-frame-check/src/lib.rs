@@ -5,6 +5,8 @@
 
 extern crate alloc;
 
+mod view;
+
 use alloc::{rc::Rc, sync::Arc};
 use core::{cell::RefCell, fmt, hash::Hasher as _, ops::Deref};
 use std::{
