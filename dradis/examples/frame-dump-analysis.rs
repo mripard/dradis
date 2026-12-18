@@ -1,7 +1,7 @@
 use std::{fmt::Display, fs, path::PathBuf};
 
 use clap::Parser;
-use frame_check::{FrameError, QRCodeFrame};
+use frame_check::{ClearedFrameView, FrameError, QRCodeFrame, QRCodeFrameView};
 use pix::{chan::Ch8, el::Pixel, rgb::Rgb8};
 use tracelimit::{error_ratelimited, warn_ratelimited};
 use tracing::{Level, debug, error, info, warn};
@@ -107,10 +107,12 @@ fn check_frame(
     height: u32,
     swap_channels: bool,
 ) -> Result<u64, Box<dyn std::error::Error>> {
+    let normalized;
     let frame = if swap_channels {
-        QRCodeFrame::from_raw_bytes_with_swapped_channels(width, height, bytes)
+        normalized = QRCodeFrame::try_from_raw_bytes_with_swapped_channels(width, height, bytes)?;
+        normalized.as_view()
     } else {
-        QRCodeFrame::from_raw_bytes(width, height, bytes)
+        QRCodeFrameView::<Rgb8>::from_raw_bytes(width, height, bytes)?
     };
 
     let _content = match frame.qrcode_content() {
@@ -150,10 +152,13 @@ fn check_frame(
     Ok(hash)
 }
 
-fn scan_different_pixels(bytes_a: &[u8], bytes_b: &[u8], width: u32, height: u32) {
-    let frame_a = QRCodeFrame::<Rgb8>::from_raw_bytes(width, height, bytes_a);
-    let frame_b = QRCodeFrame::<Rgb8>::from_raw_bytes(width, height, bytes_b);
-
+/// Compare borrowed pixels after applying each view's logical clearing.
+fn scan_different_pixels(
+    frame_a: ClearedFrameView<'_, Rgb8>,
+    frame_b: ClearedFrameView<'_, Rgb8>,
+    width: u32,
+    height: u32,
+) {
     for row in 0..height {
         for col in 0..width {
             let full_pix_a = FullRangeRgb8::from(frame_a.pixel(col, row));
@@ -190,6 +195,10 @@ fn scan_different_pixels(bytes_a: &[u8], bytes_b: &[u8], width: u32, height: u32
 }
 
 fn compare_two_frames(bytes_a: &[u8], bytes_b: &[u8], width: u32, height: u32) {
+    let frame_a = QRCodeFrameView::<Rgb8>::from_raw_bytes(width, height, bytes_a)
+        .expect("Invalid first frame buffer");
+    let frame_b = QRCodeFrameView::<Rgb8>::from_raw_bytes(width, height, bytes_b)
+        .expect("Invalid second frame buffer");
     let hash_a = check_frame(bytes_a, width, height, false).ok();
     let hash_b = check_frame(bytes_b, width, height, false).ok();
 
@@ -207,14 +216,17 @@ fn compare_two_frames(bytes_a: &[u8], bytes_b: &[u8], width: u32, height: u32) {
                 );
             }
         }
-        (None, None) => scan_different_pixels(bytes_a, bytes_b, width, height),
+        (None, None) => scan_different_pixels(
+            frame_a.cleared_frame(0, 0),
+            frame_b.cleared_frame(0, 0),
+            width,
+            height,
+        ),
         (Some(_), None) | (None, Some(_)) => {
-            let frame_a =
-                QRCodeFrame::<Rgb8>::from_raw_bytes(width, height, bytes_a).cleared_frame(128, 128);
-            let frame_b =
-                QRCodeFrame::<Rgb8>::from_raw_bytes(width, height, bytes_b).cleared_frame(128, 128);
+            let frame_a = frame_a.cleared_frame(128, 128);
+            let frame_b = frame_b.cleared_frame(128, 128);
 
-            scan_different_pixels(frame_a.as_bytes(), frame_b.as_bytes(), width, height);
+            scan_different_pixels(frame_a, frame_b, width, height);
         }
     }
 }
