@@ -13,15 +13,12 @@ use std::{
     path::Path,
 };
 
-use pix::{Raster, bgr::Bgr8, chan::Ch8, el::Pixel, gray::Gray8, rgb::Rgb8};
+use pix::{Raster, bgr::Bgr8, chan::Ch8, el::Pixel, rgb::Rgb8};
 use png::{BitDepth, ColorType, Encoder};
 use threads_pool::ThreadPool;
 use tracing::{debug, error, trace_span, warn};
 
-use crate::{
-    FrameError, FrameInner, FramePixel, Metadata, QRCODE_HEIGHT, QRCODE_WIDTH, QRCodeFrame,
-    checksum,
-};
+use crate::{FrameError, FrameInner, FramePixel, Metadata, QRCodeFrame, checksum, qr};
 
 /// Validated, tightly packed pixels with their declared pixel type.
 ///
@@ -130,30 +127,6 @@ impl<'a, P: FramePixel> FrameView<'a, P> {
             pixel: PhantomData,
         }
     }
-
-    /// Copy a top-left rectangle into a raster for QR image processing.
-    ///
-    /// Both dimensions must be nonzero. Fill pixels outside the input
-    /// frame with the raster's default clear value.
-    fn crop(&self, width: u32, height: u32) -> Raster<P> {
-        let channels = size_of::<P>();
-        let columns = self.width.min(width) as usize * channels;
-        let rows = self.height.min(height) as usize;
-        let mut cropped = Raster::<P>::with_clear(width, height);
-        for (source, destination) in self
-            .bytes
-            .chunks_exact(self.width() * channels)
-            .zip(
-                cropped
-                    .as_u8_slice_mut()
-                    .chunks_exact_mut(width as usize * channels),
-            )
-            .take(rows)
-        {
-            destination[..columns].copy_from_slice(&source[..columns]);
-        }
-        cropped
-    }
 }
 
 impl FrameView<'_, Rgb8> {
@@ -247,29 +220,23 @@ impl<'a, P: FramePixel> QRCodeFrameView<'a, P> {
         Self(FrameView::from_frame(frame))
     }
 
-    /// Decode the QR payload from the reserved top-left image rectangle.
+    /// Decode the QR payload using green-channel module-centre samples.
     ///
-    /// Copy the QR crop, convert it to grayscale, and pass it to `rxing`.
+    /// The symbol must use Boomer's pixel-aligned layout, four-module
+    /// quiet zone, and black padding in the reserved top-left area.
     ///
     /// # Errors
     ///
     /// Return [`FrameError::InvalidFrame`] if QR extraction or payload
     /// decoding fails.
     pub fn qrcode_content(&self) -> Result<String, FrameError> {
-        trace_span!("QR Code Detection").in_scope(|| {
-            let cropped = self.0.crop(QRCODE_WIDTH, QRCODE_HEIGHT);
-            let luma = Raster::<Gray8>::with_raster(&cropped);
-            let result = rxing::helpers::detect_in_luma(
-                luma.as_u8_slice().to_vec(),
-                QRCODE_WIDTH,
-                QRCODE_HEIGHT,
-                Some(rxing::BarcodeFormat::QR_CODE),
+        trace_span!("QR Code Decoding").in_scope(|| {
+            let channels = size_of::<P>();
+            qr::decode(self.0.bytes, self.0.width as usize * channels, channels).inspect_err(
+                |_error| {
+                    warn!("Couldn't decode a QR Code.");
+                },
             )
-            .map_err(|_error| {
-                warn!("Couldn't decode a QR Code.");
-                FrameError::InvalidFrame
-            })?;
-            Ok(result.getText().to_owned())
         })
     }
 

@@ -9,9 +9,11 @@ repository.workspace = true
 version.workspace = true
 
 [dependencies]
+fearless_simd.workspace = true
+fearless_simd_macros.workspace = true
 pix.workspace = true
 png.workspace = true
-rxing.workspace = true
+quircs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -21,6 +23,7 @@ twox-hash.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+qrcode.workspace = true
 test-log.workspace = true
 
 [lib]
@@ -32,4 +35,9 @@ workspace = true
 [[bench]]
 name = "bench_decode"
 path = "benches/bench_decode.rs"
+harness = false
+
+[[bench]]
+name = "bench_qr_sampler"
+path = "benches/bench_qr_sampler.rs"
 harness = false

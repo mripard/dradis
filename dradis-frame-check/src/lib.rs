@@ -6,6 +6,7 @@
 extern crate alloc;
 
 mod checksum;
+mod qr;
 mod view;
 
 pub use view::{ClearedFrameView, FrameView, QRCodeFrameView};

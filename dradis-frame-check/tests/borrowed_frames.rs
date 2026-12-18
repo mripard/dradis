@@ -4,8 +4,8 @@
 #[cfg(test)]
 mod tests {
     use dradis_frame_check::{
-        DecodeCheckArgs, DecodeCheckArgsDump, FrameError, QRCodeFrame, QRCodeFrameView,
-        decode_and_check_frame,
+        DecodeCheckArgs, DecodeCheckArgsDump, FrameError, QRCODE_HEIGHT, QRCODE_WIDTH, QRCodeFrame,
+        QRCodeFrameView, decode_and_check_frame,
     };
     use pix::{bgr::Bgra8, rgb::Rgb8};
 
@@ -87,6 +87,30 @@ mod tests {
             Some(FrameError::InvalidFrame),
             "A typed borrowed frame requires complete pixel storage"
         );
+    }
+
+    /// Validate frames with altered red and blue bytes in the QR area.
+    ///
+    /// Green-only decoding and zero substitution during hashing must
+    /// preserve the original metadata result for both pixel orders.
+    #[test]
+    fn ignores_red_and_blue_in_qr_area() {
+        for (original, swap) in [(RGB, false), (BGR, true)] {
+            let expected = decode_and_check_frame(original, args(swap)).expect("Valid capture");
+            let mut bytes = original.to_vec();
+            for y in 0..QRCODE_HEIGHT as usize {
+                for x in 0..QRCODE_WIDTH as usize {
+                    let offset = (y * WIDTH as usize + x) * 3;
+                    bytes[offset] = 37;
+                    bytes[offset + 2] = 211;
+                }
+            }
+            assert_eq!(
+                decode_and_check_frame(&bytes, args(swap)),
+                Ok(expected),
+                "Only green contributes to QR decoding; the entire QR area is excluded from hashing"
+            );
+        }
     }
 
     /// Preserve RGB pixel values while borrowing and logically clearing.
